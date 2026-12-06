@@ -11,8 +11,10 @@ import urllib.request
 import re
 import json
 import random
+import struct
 import sys
 import os
+import zlib
 from collections import Counter
 
 def get_html(url, timeout=15, extra_headers=None):
@@ -45,9 +47,9 @@ nums = sorted({int(n) for n in re.findall(r'/about/versions/([0-9]+)(?=["/#?\']|
 if not nums:
     print("Could not find any Android version links.")
     sys.exit(1)
-latest_version = str(nums[-1])  # numeric max, used as VERSION.RELEASE (canary tracks the next major)
+latest_version = str(nums[-1])  # numeric max, used to fetch the current supported Pixel device list
 latest_build_url = f"https://developer.android.com/about/versions/{latest_version}"
-print(f"Latest Android version: {latest_version}")
+print(f"Latest Android preview/version page: {latest_version}")
 
 print("Fetching latest factory image info...")
 latest_html = get_html(latest_build_url)
@@ -236,6 +238,222 @@ def resolve_security_patch(build_id):
 
     return existing_meta.get("VERSION.SECURITY_PATCH", "")
 
+def api_to_release(api_val, api_map):
+    """Map an API level (e.g. 37 or '37.2') to its numeric Android VERSION.RELEASE (e.g. '17')."""
+    m = re.match(r'^(\d+)', str(api_val).strip())
+    if not m:
+        return None
+    major_api = int(m.group(1))
+    matches = [int(k) for k, v in api_map.items() if k.isdigit() and v == major_api and int(k) >= 9]
+    if matches:
+        return str(max(matches))
+    if major_api >= 33:
+        return str(major_api - 20)
+    if 29 <= major_api <= 32:
+        return "12" if major_api >= 31 else str(major_api - 19)
+    return None
+
+def read_remote_zip_build_prop(zip_url, timeout=15):
+    """Read build.prop from a remote Android SDK system image ZIP using HTTP Range requests."""
+    try:
+        head_req = urllib.request.Request(zip_url, method="HEAD", headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(head_req, timeout=timeout) as resp:
+            size = int(resp.headers['Content-Length'])
+
+        tail_len = min(size, 65536)
+        tail_start = size - tail_len
+        tail_req = urllib.request.Request(
+            zip_url,
+            headers={'User-Agent': 'Mozilla/5.0', 'Range': f'bytes={tail_start}-{size - 1}'}
+        )
+        tail = urllib.request.urlopen(tail_req, timeout=timeout).read()
+
+        eocd_pos = tail.rfind(b'PK\x05\x06')
+        if eocd_pos == -1:
+            return {}
+        cd_size, cd_offset = struct.unpack_from('<II', tail, eocd_pos + 12)
+
+        # Handle ZIP64 EOCD if needed
+        if cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF:
+            loc_pos = tail.rfind(b'PK\x06\x07', 0, eocd_pos)
+            if loc_pos == -1:
+                return {}
+            z64_off = struct.unpack_from('<Q', tail, loc_pos + 8)[0]
+            if z64_off >= tail_start:
+                z64 = tail[z64_off - tail_start:]
+            else:
+                z64_req = urllib.request.Request(
+                    zip_url,
+                    headers={'User-Agent': 'Mozilla/5.0', 'Range': f'bytes={z64_off}-{z64_off + 55}'}
+                )
+                z64 = urllib.request.urlopen(z64_req, timeout=timeout).read()
+            if not z64.startswith(b'PK\x06\x06'):
+                return {}
+            cd_size, cd_offset = struct.unpack_from('<QQ', z64, 40)
+
+        cd_req = urllib.request.Request(
+            zip_url,
+            headers={'User-Agent': 'Mozilla/5.0', 'Range': f'bytes={cd_offset}-{cd_offset + cd_size - 1}'}
+        )
+        cd = urllib.request.urlopen(cd_req, timeout=timeout).read()
+
+        pos = 0
+        while pos + 46 <= len(cd) and cd[pos:pos + 4] == b'PK\x01\x02':
+            comp_method = struct.unpack_from('<H', cd, pos + 10)[0]
+            comp_size, uncomp_size = struct.unpack_from('<II', cd, pos + 20)
+            fname_len, extra_len, comment_len = struct.unpack_from('<HHH', cd, pos + 28)
+            local_off = struct.unpack_from('<I', cd, pos + 42)[0]
+            fname = cd[pos + 46:pos + 46 + fname_len].decode('utf-8', errors='replace')
+            extra = cd[pos + 46 + fname_len:pos + 46 + fname_len + extra_len]
+            pos += 46 + fname_len + extra_len + comment_len
+
+            if not fname.endswith('/build.prop') and fname != 'build.prop':
+                continue
+
+            if comp_size == 0xFFFFFFFF or uncomp_size == 0xFFFFFFFF or local_off == 0xFFFFFFFF:
+                ep = 0
+                while ep + 4 <= len(extra):
+                    hid, hsz = struct.unpack_from('<HH', extra, ep)
+                    ep += 4
+                    if hid == 0x0001:
+                        zp = ep
+                        if uncomp_size == 0xFFFFFFFF:
+                            uncomp_size = struct.unpack_from('<Q', extra, zp)[0]
+                            zp += 8
+                        if comp_size == 0xFFFFFFFF:
+                            comp_size = struct.unpack_from('<Q', extra, zp)[0]
+                            zp += 8
+                        if local_off == 0xFFFFFFFF:
+                            local_off = struct.unpack_from('<Q', extra, zp)[0]
+                        break
+                    ep += hsz
+
+            end_byte = min(size - 1, local_off + 30 + fname_len + 256 + comp_size)
+            entry_req = urllib.request.Request(
+                zip_url,
+                headers={'User-Agent': 'Mozilla/5.0', 'Range': f'bytes={local_off}-{end_byte}'}
+            )
+            chunk = urllib.request.urlopen(entry_req, timeout=timeout).read()
+            l_fn_len, l_ex_len = struct.unpack_from('<HH', chunk, 26)
+            data = chunk[30 + l_fn_len + l_ex_len:30 + l_fn_len + l_ex_len + comp_size]
+            if comp_method == 8:
+                data = zlib.decompress(data, -15)
+
+            props = {}
+            for line in data.decode('utf-8', errors='replace').splitlines():
+                if '=' in line and not line.startswith('#'):
+                    k, v = line.split('=', 1)
+                    props[k.strip()] = v.strip()
+            return props
+    except Exception as e:
+        print(f"Warning: Failed to read build.prop from {zip_url}: {e}", file=sys.stderr)
+    return {}
+
+def resolve_release_version(build_id, is_canary=True):
+    """
+    Resolve numeric VERSION.RELEASE (ro.build.version.release) for the selected build.
+    1. For Canary builds, inspects Google's official Android SDK Canary system image manifest
+       and build.prop (via HTTP Range) to get the exact ro.build.version.release (and <api-level>).
+       Note: Canary builds report the latest finalized/released Android version (e.g. 17) until
+       the next major Android SDK is finalized, even after the next preview/beta page goes live.
+    2. For non-Canary builds, maps known finalized build ID prefixes via source.android.com / factory images.
+    3. Falls back to the latest released (stable) Android version from source.android.com /
+       developers.google.com/android/images, and only lastly to latest_version.
+    """
+    load_reference_pages()
+    api_map = _ref_cache["api_map"]
+    img_html = _ref_cache["img_html"]
+    bid_clean = build_id.strip().upper()
+    m_stem = re.match(r'^([A-Z0-9]{3,4}\.\d{6})', bid_clean)
+    bid_stem = m_stem.group(1) if m_stem else bid_clean
+
+    # 1. Check Android SDK Canary system image manifest + build.prop
+    if is_canary:
+        manifest_bases = [
+            "https://dl.google.com/android/repository/sys-img/google_apis_playstore/",
+            "https://dl.google.com/android/repository/sys-img/google_apis/",
+        ]
+        for base_url in manifest_bases:
+            try:
+                req = urllib.request.Request(
+                    base_url + "sys-img2-3.xml",
+                    headers={'User-Agent': 'Mozilla/5.0'}
+                )
+                xml = urllib.request.urlopen(req, timeout=15).read().decode('utf-8')
+            except Exception as e:
+                print(f"Warning: Failed to fetch {base_url}sys-img2-3.xml: {e}", file=sys.stderr)
+                continue
+
+            candidates = []
+            for pkg in re.findall(r'<remotePackage[^>]*>.*?</remotePackage>', xml, re.S):
+                m_path = re.search(r'path="([^"]+)"', pkg)
+                m_api = re.search(r'<api-level>([^<]+)</api-level>', pkg)
+                m_url = re.search(r'<url>([^<]+)</url>', pkg)
+                if not m_path or not m_api or not m_url:
+                    continue
+                path = m_path.group(1)
+                if 'canary' not in path.lower():
+                    continue
+                m_date = re.search(r'android-canary-(\d{8})', path, re.I)
+                date_key = int(m_date.group(1)) if m_date else 0
+                abi_prio = 1 if 'arm64' in path.lower() else 0
+                candidates.append((date_key, abi_prio, m_api.group(1).strip(), base_url + m_url.group(1).strip()))
+
+            if not candidates:
+                continue
+
+            candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            # Deduplicate by date_key (preferring arm64-v8a)
+            seen_dates = set()
+            unique_candidates = []
+            for cand in candidates:
+                if cand[0] not in seen_dates:
+                    seen_dates.add(cand[0])
+                    unique_candidates.append(cand)
+
+            fallback_prop_rel = None
+            fallback_xml_rel = None
+            for _, _, xml_api, zip_url in unique_candidates[:3]:
+                xml_rel = api_to_release(xml_api, api_map)
+                if fallback_xml_rel is None and xml_rel:
+                    fallback_xml_rel = xml_rel
+
+                props = read_remote_zip_build_prop(zip_url)
+                prop_rel = props.get("ro.build.version.release", "").strip()
+                prop_bid = props.get("ro.build.id", "").strip().upper()
+                if prop_rel.isdigit():
+                    if fallback_prop_rel is None:
+                        fallback_prop_rel = prop_rel
+                    if prop_bid == bid_clean or (bid_stem and prop_bid.startswith(bid_stem)):
+                        return prop_rel
+
+            if fallback_prop_rel:
+                return fallback_prop_rel
+            if fallback_xml_rel:
+                return fallback_xml_rel
+
+    # 2. Non-Canary build: try mapping its build ID prefix directly
+    if not is_canary:
+        api = build_id_to_api(bid_clean)
+        if api:
+            rel = api_to_release(api, api_map)
+            if rel:
+                return rel
+
+    # 3. Fallback to latest released (stable) Android version (excludes unreleased previews)
+    if api_map:
+        max_api = max(api_map.values())
+        rel = api_to_release(max_api, api_map)
+        if rel:
+            return rel
+
+    if img_html:
+        stable_vers = [int(v) for v in re.findall(r'<td>\s*(\d+)\.\d+\.\d+\s*\([A-Z0-9]+\.\d{6}', img_html, re.I)]
+        if stable_vers:
+            return str(max(stable_vers))
+
+    return latest_version
+
 def select_primary_initial_sdk(api_counts):
     """
     Given a Counter({api_level: build_count}), filter out brief pre-release factory
@@ -370,6 +588,7 @@ station_json = urllib.request.urlopen(station_req, timeout=10).read().decode('ut
 
 build_id = None
 build_inc = None
+is_canary = False
 
 # Prefer structured parsing so name/id pairs stay aligned and we take the newest
 # CANARY entry; fall back to the regex pairing if the shape is unexpected.
@@ -387,6 +606,7 @@ try:
     builds = []
     collect_builds(json.loads(station_json), builds)
     canary = [b for b in builds if "canary" in json.dumps(b[2]).lower()]
+    is_canary = bool(canary)
     pick = (canary or builds)[-1] if (canary or builds) else None
     if pick:
         build_id, build_inc = pick[0], pick[1]
@@ -398,6 +618,7 @@ if not build_id or not build_inc:
                       re.finditer(r'"buildId"\s*:\s*"([^"]+)"', station_json)):
         build_id = rc.group(1)
         build_inc = bi.group(1)
+    is_canary = bool(build_id and build_id.upper().startswith("ZP"))
 
 if not build_id or not build_inc:
     print("Could not parse build id/incremental from flash station response.")
@@ -408,10 +629,9 @@ if not security_patch:
     print(f"Could not resolve security patch for build ID: {build_id}")
     sys.exit(1)
 
-print(f"Resolved build {build_id} ({build_inc}) -> security patch {security_patch}")
-
 # Fingerprint keeps the literal "CANARY"; ro.build.version.release is numeric.
-RELEASE = latest_version
+RELEASE = resolve_release_version(build_id, is_canary=is_canary)
+print(f"Resolved build {build_id} ({build_inc}) -> Android {RELEASE}, security patch {security_patch}")
 fingerprint = f"google/{product}/{device}:CANARY/{build_id}/{build_inc}:user/release-keys"
 
 existing_meta["MANUFACTURER"] = "Google"
